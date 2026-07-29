@@ -1,5 +1,6 @@
-import { app, BrowserWindow, Tray, nativeImage } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage, Tray } from 'electron';
 import path from 'node:path';
+import { IPC_CHANNELS } from '../src/ipc/channels';
 
 process.env.APP_ROOT = path.join(__dirname, '..');
 
@@ -70,12 +71,20 @@ function togglePopoverWindow(): void {
   }
 
   if (popoverWindow.isVisible()) {
+    popoverWindow.webContents.send(IPC_CHANNELS.popover.willHide);
     popoverWindow.hide();
     return;
   }
 
+  popoverWindow.webContents.send(IPC_CHANNELS.popover.willShow);
   popoverWindow.show();
   popoverWindow.focus();
+}
+
+function assertPopoverSender(senderId: number): void {
+  if (!popoverWindow || popoverWindow.webContents.id !== senderId) {
+    throw new Error('Blocked IPC request from an unknown renderer.');
+  }
 }
 
 function createTray(): Tray {
@@ -85,7 +94,7 @@ function createTray(): Tray {
   return createdTray;
 }
 
-function runSmokeChecks(): void {
+async function runSmokeChecks(): Promise<void> {
   if (!tray) {
     throw new Error('Tray was not created.');
   }
@@ -94,16 +103,57 @@ function runSmokeChecks(): void {
     throw new Error('Popover window was not created.');
   }
 
-  togglePopoverWindow();
-
-  if (!popoverWindow.isVisible()) {
-    throw new Error('Popover did not become visible after first toggle.');
+  if (popoverWindow.webContents.isLoading()) {
+    await new Promise<void>((resolve) => {
+      popoverWindow?.webContents.once('did-finish-load', () => resolve());
+    });
   }
 
-  togglePopoverWindow();
+  await popoverWindow.webContents.executeJavaScript(
+    `
+      (() => {
+        const counters = { willShow: 0, willHide: 0 };
+        const offShow = window.appApi.popover.onWillShow(() => {
+          counters.willShow += 1;
+        });
+        const offHide = window.appApi.popover.onWillHide(() => {
+          counters.willHide += 1;
+        });
+        window.__frogTimerIpcSmoke = { counters, cleanup: () => { offShow(); offHide(); } };
+      })();
+    `,
+    true,
+  );
+
+  await popoverWindow.webContents.executeJavaScript('window.appApi.popover.toggle()', true);
+
+  if (!popoverWindow.isVisible()) {
+    throw new Error('Popover did not become visible after IPC toggle.');
+  }
+
+  await popoverWindow.webContents.executeJavaScript('window.appApi.popover.toggle()', true);
 
   if (popoverWindow.isVisible()) {
-    throw new Error('Popover did not hide after second toggle.');
+    throw new Error('Popover did not hide after second IPC toggle.');
+  }
+
+  const counters = (await popoverWindow.webContents.executeJavaScript(
+    'window.__frogTimerIpcSmoke?.counters',
+    true,
+  )) as { willShow: number; willHide: number } | undefined;
+
+  await popoverWindow.webContents.executeJavaScript(
+    `
+      (() => {
+        window.__frogTimerIpcSmoke?.cleanup();
+        delete window.__frogTimerIpcSmoke;
+      })();
+    `,
+    true,
+  );
+
+  if (!counters || counters.willShow < 1 || counters.willHide < 1) {
+    throw new Error('Popover lifecycle IPC events were not observed in renderer.');
   }
 }
 
@@ -128,9 +178,20 @@ app.on('before-quit', () => {
 void app.whenReady().then(() => {
   popoverWindow = createPopoverWindow();
   tray = createTray();
+  ipcMain.handle(IPC_CHANNELS.popover.toggle, (event) => {
+    assertPopoverSender(event.sender.id);
+    togglePopoverWindow();
+  });
 
   if (process.env.FROG_TIMER_SMOKE_TEST === '1') {
-    runSmokeChecks();
-    app.quit();
+    void runSmokeChecks()
+      .then(() => {
+        app.quit();
+      })
+      .catch((error: unknown) => {
+        console.error('Smoke checks failed.', error);
+        app.exitCode = 1;
+        app.quit();
+      });
   }
 });

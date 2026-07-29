@@ -17,5 +17,5 @@
 
     "noEmit": true
   },
-  "include": ["electron"]
+  "include": ["electron", "src/ipc/channels.ts", "src/ipc/contracts.ts"]
 }

@@ -1,8 +1,8 @@
-import type { AppApi } from '../electron/preload';
+import type { RendererAppApi } from './ipc/contracts';
 
 declare global {
   interface Window {
-    appApi: AppApi;
+    appApi: RendererAppApi;
   }
 }
 
